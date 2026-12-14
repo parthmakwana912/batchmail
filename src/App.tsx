@@ -56,20 +56,21 @@ import {
 } from './lib/gmail';
 import { stripHtmlToText } from './lib/html';
 import {
+  clearLocalScheduledCampaignsForAccount,
   formatCountdown,
   loadScheduledCampaigns,
   persistScheduledCampaigns,
 } from './lib/schedule';
 import {
   cancelOnCloud,
-  clearCloudSchedulerConfig,
   fetchCloudStatuses,
-  loadCloudSchedulerConfig,
+  popLegacyLocalCloudConfig,
   rescheduleOnCloud,
-  saveCloudSchedulerConfig,
+  resetDraftSecret,
   scheduleOnCloud,
   sendCloudJobNow,
   serializeAttachmentsForCloud,
+  wipeAllLocalCloudSecrets,
 } from './lib/cloudScheduler';
 import {
   acknowledgeAccountCampaignOutcome,
@@ -101,29 +102,6 @@ import {
 
 const DEFAULT_TEMPLATE = STARTER_TEMPLATES[0];
 const THEME_STORAGE_KEY = 'dispatch_theme_v1';
-const CLOUD_MIGRATED_UIDS_KEY = 'dispatch_cloud_migrated_uids_v1';
-
-function hasMigratedUidToCloud(uid: string): boolean {
-  try {
-    const raw = localStorage.getItem(CLOUD_MIGRATED_UIDS_KEY);
-    if (!raw) return false;
-    const map = JSON.parse(raw) as Record<string, boolean>;
-    return Boolean(map && map[uid]);
-  } catch {
-    return false;
-  }
-}
-
-function markUidMigratedToCloud(uid: string): void {
-  try {
-    const raw = localStorage.getItem(CLOUD_MIGRATED_UIDS_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
-    map[uid] = true;
-    localStorage.setItem(CLOUD_MIGRATED_UIDS_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore localStorage errors
-  }
-}
 
 const TAB_META: Record<
   AppTab,
@@ -396,10 +374,31 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     if (isSending) return;
+    const prevEmail = user?.email?.trim().toLowerCase() ?? null;
     await logout();
+    wipeAllLocalCloudSecrets();
+    resetDraftSecret();
+    clearLocalScheduledCampaignsForAccount(prevEmail);
     setUser(null);
     setAuthError(null);
-  }, [isSending]);
+    setCloudConfig(null);
+    setCloudError(null);
+    setCloudModalOpen(false);
+    setConfirmState(null);
+    setParsedCsv(null);
+    setColumnMapping({ nameColumn: '', emailColumn: '' });
+    setRecipients([]);
+    setAttachments([]);
+    setLogs([]);
+    setIsDryRunLogs(false);
+    updateScheduledCampaigns((prev) =>
+      prev.filter(
+        (c) =>
+          c.dispatchMode !== 'cloud' &&
+          (!prevEmail || c.senderEmail.trim().toLowerCase() !== prevEmail)
+      )
+    );
+  }, [isSending, user?.email, updateScheduledCampaigns]);
 
   // CSV / Excel Import & Recipient handlers
   const applyParsedData = useCallback((parsed: ParsedCsvData) => {
@@ -584,13 +583,18 @@ export default function App() {
   const handleSaveCloudConfig = useCallback(
     (next: CloudSchedulerConfig) => {
       if (!activeAccountEmail || !user?.uid) return;
+      if (next.connectedEmail.trim().toLowerCase() !== activeAccountEmail) {
+        setCloudError(
+          `Relay account mismatch: signed in as ${activeAccountEmail}, not ${next.connectedEmail}.`
+        );
+        return;
+      }
+      resetDraftSecret();
       setCloudConfig(next);
-      saveCloudSchedulerConfig(activeAccountEmail, next);
-      markUidMigratedToCloud(user.uid);
       setCloudError(null);
       void saveAccountCloudConfig(user.uid, next).catch(() => {
         setCloudError(
-          'Connected on this device, but could not sync Cloud Auto-Send settings to your account.'
+          'Connected for this session, but could not save Cloud Auto-Send settings to your account.'
         );
       });
     },
@@ -598,18 +602,16 @@ export default function App() {
   );
 
   const handleDisconnectCloud = useCallback(() => {
-    if (activeAccountEmail) {
-      clearCloudSchedulerConfig(activeAccountEmail);
-    }
+    wipeAllLocalCloudSecrets();
+    resetDraftSecret();
     if (user?.uid) {
-      markUidMigratedToCloud(user.uid);
       void deleteAccountCloudConfig(user.uid).catch(() => {
         // Best-effort remote cleanup
       });
     }
     setCloudConfig(null);
     setCloudError(null);
-  }, [activeAccountEmail, user?.uid]);
+  }, [user?.uid]);
 
   const syncCloudStatuses = useCallback(
     async (
@@ -626,14 +628,17 @@ export default function App() {
       try {
         const result = await fetchCloudStatuses(targetConfig);
         const syncedAt = Date.now();
+        const verifiedEmail =
+          result.email && result.email.trim().toLowerCase() === targetEmail
+            ? result.email.trim()
+            : targetConfig.connectedEmail;
         const updatedConfig: CloudSchedulerConfig = {
           ...targetConfig,
-          connectedEmail: result.email || targetConfig.connectedEmail,
+          connectedEmail: verifiedEmail,
           remainingQuota: result.remainingQuota,
           lastSyncedAt: syncedAt,
         };
         setCloudConfig(updatedConfig);
-        saveCloudSchedulerConfig(targetEmail, updatedConfig);
 
         if (targetUid && result.remainingQuota !== targetConfig.remainingQuota) {
           void updateAccountCloudQuota(
@@ -753,12 +758,13 @@ export default function App() {
     const currentEmail = activeAccountEmail;
 
     // Reset immediately on account switch so another account's relay never flashes
-    const localCachedConfig = loadCloudSchedulerConfig(currentEmail);
-    setCloudConfig(localCachedConfig);
+    setCloudConfig(null);
     setCloudError(null);
 
     const hydrateAccountFromFirestore = async () => {
-      let resolvedConfig: CloudSchedulerConfig | null = localCachedConfig;
+      let resolvedConfig: CloudSchedulerConfig | null = null;
+      // Pop & immediately wipe any legacy localStorage relay entry so secrets never linger on disk
+      const legacyLocalConfig = popLegacyLocalCloudConfig(currentEmail);
 
       try {
         const remoteConfig = await loadAccountCloudConfig(currentUid);
@@ -767,24 +773,30 @@ export default function App() {
         if (remoteConfig) {
           resolvedConfig = remoteConfig;
           setCloudConfig(remoteConfig);
-          saveCloudSchedulerConfig(currentEmail, remoteConfig);
-          markUidMigratedToCloud(currentUid);
-        } else if (localCachedConfig && !hasMigratedUidToCloud(currentUid)) {
-          // One-time automatic migration of an existing localStorage relay into Firestore
-          resolvedConfig = localCachedConfig;
-          markUidMigratedToCloud(currentUid);
-          void saveAccountCloudConfig(currentUid, localCachedConfig).catch(() => {
+        } else if (
+          legacyLocalConfig &&
+          legacyLocalConfig.connectedEmail.trim().toLowerCase() === currentEmail
+        ) {
+          // One-time secure migration of a pre-hardening local relay into authenticated Firestore
+          resolvedConfig = legacyLocalConfig;
+          setCloudConfig(legacyLocalConfig);
+          void saveAccountCloudConfig(currentUid, legacyLocalConfig).catch(() => {
             // Non-blocking background migration
           });
         } else {
-          // Firestore is authoritative once migrated: account has no Cloud Auto-Send configured
           resolvedConfig = null;
           setCloudConfig(null);
-          clearCloudSchedulerConfig(currentEmail);
-          markUidMigratedToCloud(currentUid);
         }
       } catch {
-        // If Firestore is temporarily unreachable, fall back gracefully to local cache for this account
+        // Do not fall back to unencrypted browser storage if Firestore is unreachable
+        if (
+          !cancelled &&
+          legacyLocalConfig &&
+          legacyLocalConfig.connectedEmail.trim().toLowerCase() === currentEmail
+        ) {
+          resolvedConfig = legacyLocalConfig;
+          setCloudConfig(legacyLocalConfig);
+        }
       }
 
       let mergedHasUnfinishedCloudJobs = false;
@@ -1277,7 +1289,6 @@ export default function App() {
             lastSyncedAt: syncedAt,
           };
           setCloudConfig(updatedCloud);
-          saveCloudSchedulerConfig(user?.email || updatedCloud.connectedEmail, updatedCloud);
 
           const nextJob: ScheduledCampaign = {
             id: jobId,
@@ -2311,6 +2322,7 @@ export default function App() {
       <CloudSchedulerModal
         open={cloudModalOpen}
         config={cloudConfig}
+        accountEmail={user?.email ?? null}
         onClose={() => setCloudModalOpen(false)}
         onSaveConfig={handleSaveCloudConfig}
         onDisconnect={handleDisconnectCloud}

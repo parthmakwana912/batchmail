@@ -85,8 +85,9 @@ export function escapeHtmlText(text: string): string {
 }
 
 export function sanitizeLinkUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
+  // Strip ASCII control characters (prevents control-char protocol obfuscation)
+  const trimmed = rawUrl.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!trimmed || trimmed.startsWith('//')) return null;
 
   // Allow mailto: or http(s): only; auto-prefix bare domains safely
   let candidate = trimmed;
@@ -257,12 +258,8 @@ export function sanitizeHtmlToFragment(html: string, targetDoc: Document): Docum
 export function sanitizeEmailHtml(html: string): string {
   if (!html) return '';
   if (typeof DOMParser === 'undefined') {
-    // Non-browser fallback (e.g. CLI test scripts)
-    return html
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
-      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/javascript:/gi, '');
+    // Non-browser fail-safe: escape everything rather than relying on regex HTML filtering
+    return escapeHtmlText(html);
   }
 
   const outDoc = document.implementation.createHTMLDocument('');

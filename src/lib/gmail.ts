@@ -112,8 +112,10 @@ function encodeMimeHeaderWord(value: string): string {
   return `=?UTF-8?B?${bytesToBase64(bytes)}?=`;
 }
 
+const SINGLE_EMAIL_REGEX = /^[^\s@<>,;:"()]+@[^\s@<>,;:"()]+\.[^\s@<>,;:"()]{2,}$/;
+
 function formatAddressHeader(name: string, email: string): string {
-  const cleanEmail = sanitizeHeaderValue(email);
+  const cleanEmail = sanitizeHeaderValue(email).replace(/[<>]/g, '');
   const cleanName = sanitizeHeaderValue(name);
   if (!cleanName) return cleanEmail;
 
@@ -193,7 +195,10 @@ export function buildRawMimeMessage(params: Omit<SendGmailParams, 'accessToken'>
   headers.push(`To: ${formatAddressHeader(params.toName || '', params.toEmail)}`);
 
   if (params.replyTo && params.replyTo.trim()) {
-    headers.push(`Reply-To: ${sanitizeHeaderValue(params.replyTo)}`);
+    const cleanReplyTo = sanitizeHeaderValue(params.replyTo);
+    if (SINGLE_EMAIL_REGEX.test(cleanReplyTo)) {
+      headers.push(`Reply-To: ${cleanReplyTo}`);
+    }
   }
 
   headers.push(`Subject: ${encodeMimeHeaderWord(params.subject)}`);
@@ -261,8 +266,11 @@ export function validateMimeDryRun(
 ): DryRunValidationResult {
   const issues: string[] = [];
 
-  if (!params.toEmail.trim()) {
-    issues.push('Missing recipient email');
+  if (!params.toEmail.trim() || !SINGLE_EMAIL_REGEX.test(params.toEmail.trim())) {
+    issues.push('Invalid or missing recipient email');
+  }
+  if (params.replyTo && params.replyTo.trim() && !SINGLE_EMAIL_REGEX.test(params.replyTo.trim())) {
+    issues.push('Invalid Reply-To email address');
   }
   if (!params.subject.trim()) {
     issues.push('Empty subject line');

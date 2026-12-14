@@ -54,7 +54,8 @@ service cloud.firestore {
     function isSignedIn() {
       return request.auth != null
         && request.auth.uid != null
-        && request.auth.token.email_verified == true;
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
     }
 
     function isOwner(userId) {
@@ -115,6 +116,7 @@ service cloud.firestore {
         && data.secret.size() >= 16
         && data.secret.size() <= 128
         && isValidEmail(data.connectedEmail)
+        && data.connectedEmail.lower() == request.auth.token.email.lower()
         && data.remainingQuota is int
         && data.remainingQuota >= 0
         && data.remainingQuota <= 10000
@@ -159,6 +161,7 @@ service cloud.firestore {
         && data.ownerId is string
         && data.ownerId == userId
         && isValidEmail(data.senderEmail)
+        && data.senderEmail.lower() == request.auth.token.email.lower()
         && data.subject is string
         && data.subject.size() <= 500
         && data.scheduledAt is int

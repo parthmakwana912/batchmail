@@ -1,8 +1,12 @@
 import type { CloudSchedulerConfig, EmailAttachment } from '../types';
 
+// Legacy localStorage keys kept strictly for one-time migration into Firestore + immediate wipe
 const LEGACY_CLOUD_CONFIG_STORAGE_KEY = 'dispatch_cloud_scheduler_v1';
 const CLOUD_CONFIG_MAP_STORAGE_KEY = 'dispatch_cloud_scheduler_accounts_v2';
 const CLOUD_SECRET_DRAFT_KEY = 'dispatch_cloud_secret_draft_v1';
+
+// In-memory only draft secret (never persisted to localStorage/sessionStorage)
+let inMemoryDraftSecret: string | null = null;
 
 const APPS_SCRIPT_URL_PATTERN =
   /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/;
@@ -57,113 +61,95 @@ function normalizeEmailKey(email?: string | null): string {
 }
 
 export function generateCloudSecret(): string {
-  const bytes = new Uint8Array(18);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('Secure random number generation is required to create a Cloud Auto-Send secret.');
   }
+  const bytes = new Uint8Array(24); // 192 bits of cryptographic entropy
+  crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function getOrCreateDraftSecret(): string {
-  if (typeof localStorage === 'undefined') return generateCloudSecret();
-  try {
-    const existing = localStorage.getItem(CLOUD_SECRET_DRAFT_KEY);
-    if (existing && existing.length >= 24) return existing;
-    const fresh = generateCloudSecret();
-    localStorage.setItem(CLOUD_SECRET_DRAFT_KEY, fresh);
-    return fresh;
-  } catch {
-    return generateCloudSecret();
+  if (inMemoryDraftSecret && inMemoryDraftSecret.length >= 32) {
+    return inMemoryDraftSecret;
   }
+  inMemoryDraftSecret = generateCloudSecret();
+  return inMemoryDraftSecret;
 }
 
-export function saveDraftSecret(secret: string): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(CLOUD_SECRET_DRAFT_KEY, secret);
-  } catch {
-    // Ignore storage errors
-  }
+export function resetDraftSecret(): void {
+  inMemoryDraftSecret = null;
 }
 
-function readCloudConfigMap(): Record<string, CloudSchedulerConfig> {
-  if (typeof localStorage === 'undefined') return {};
-  const map: Record<string, CloudSchedulerConfig> = {};
+/**
+ * One-time read-and-wipe migration for accounts that previously stored an Apps Script
+ * relay in localStorage before Cloud Firestore sync was enabled.
+ */
+export function popLegacyLocalCloudConfig(
+  accountEmail?: string | null
+): CloudSchedulerConfig | null {
+  const key = normalizeEmailKey(accountEmail);
+  if (!key || typeof localStorage === 'undefined') return null;
+
+  let matched: CloudSchedulerConfig | null = null;
   try {
     const rawMap = localStorage.getItem(CLOUD_CONFIG_MAP_STORAGE_KEY);
     if (rawMap) {
       const parsed = JSON.parse(rawMap) as Record<string, CloudSchedulerConfig>;
       if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (
-            v &&
-            typeof v.webAppUrl === 'string' &&
-            typeof v.secret === 'string' &&
-            isValidAppsScriptUrl(v.webAppUrl)
-          ) {
-            map[normalizeEmailKey(k)] = v;
-          }
+        const entry = parsed[key];
+        if (
+          entry &&
+          typeof entry.webAppUrl === 'string' &&
+          typeof entry.secret === 'string' &&
+          isValidAppsScriptUrl(entry.webAppUrl)
+        ) {
+          matched = entry;
+        }
+        delete parsed[key];
+        if (Object.keys(parsed).length === 0) {
+          localStorage.removeItem(CLOUD_CONFIG_MAP_STORAGE_KEY);
+        } else {
+          localStorage.setItem(CLOUD_CONFIG_MAP_STORAGE_KEY, JSON.stringify(parsed));
         }
       }
     }
 
-    // One-time migration from legacy single-config key so existing users stay connected
     const legacyRaw = localStorage.getItem(LEGACY_CLOUD_CONFIG_STORAGE_KEY);
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw) as CloudSchedulerConfig;
       const legacyKey = normalizeEmailKey(legacy?.connectedEmail);
       if (
-        legacyKey &&
+        !matched &&
+        legacyKey === key &&
         legacy &&
         typeof legacy.webAppUrl === 'string' &&
         typeof legacy.secret === 'string' &&
-        isValidAppsScriptUrl(legacy.webAppUrl) &&
-        !map[legacyKey]
+        isValidAppsScriptUrl(legacy.webAppUrl)
       ) {
-        map[legacyKey] = legacy;
-        localStorage.setItem(CLOUD_CONFIG_MAP_STORAGE_KEY, JSON.stringify(map));
+        matched = legacy;
       }
       localStorage.removeItem(LEGACY_CLOUD_CONFIG_STORAGE_KEY);
     }
+
+    localStorage.removeItem(CLOUD_SECRET_DRAFT_KEY);
   } catch {
     // Ignore storage read errors
   }
-  return map;
+
+  return matched;
 }
 
-export function loadCloudSchedulerConfig(accountEmail?: string | null): CloudSchedulerConfig | null {
-  const key = normalizeEmailKey(accountEmail);
-  if (!key) return null;
-  const map = readCloudConfigMap();
-  return map[key] ?? null;
-}
-
-export function saveCloudSchedulerConfig(
-  accountEmail: string,
-  config: CloudSchedulerConfig
-): void {
-  const key = normalizeEmailKey(accountEmail || config.connectedEmail);
-  if (!key || typeof localStorage === 'undefined') return;
+/**
+ * Ensures zero Cloud Auto-Send credentials remain in browser localStorage.
+ */
+export function wipeAllLocalCloudSecrets(): void {
+  inMemoryDraftSecret = null;
+  if (typeof localStorage === 'undefined') return;
   try {
-    const map = readCloudConfigMap();
-    map[key] = config;
-    localStorage.setItem(CLOUD_CONFIG_MAP_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function clearCloudSchedulerConfig(accountEmail?: string | null): void {
-  const key = normalizeEmailKey(accountEmail);
-  if (!key || typeof localStorage === 'undefined') return;
-  try {
-    const map = readCloudConfigMap();
-    delete map[key];
-    localStorage.setItem(CLOUD_CONFIG_MAP_STORAGE_KEY, JSON.stringify(map));
+    localStorage.removeItem(LEGACY_CLOUD_CONFIG_STORAGE_KEY);
+    localStorage.removeItem(CLOUD_CONFIG_MAP_STORAGE_KEY);
+    localStorage.removeItem(CLOUD_SECRET_DRAFT_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -363,8 +349,22 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'BatchMail Cloud Auto-Send Relay',
-    version: '1.2',
+    version: '1.3',
   });
+}
+
+function timingSafeEqual_(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  let diff = a.length ^ b.length;
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function sanitizeHeader_(val) {
+  return String(val || '').replace(/[\\r\\n]+/g, ' ').trim();
 }
 
 function doPost(e) {
@@ -373,7 +373,7 @@ function doPost(e) {
       return jsonOut_({ ok: false, error: 'Empty request body.' });
     }
     const req = JSON.parse(e.postData.contents);
-    if (!req || req.secret !== BATCHMAIL_SECRET) {
+    if (!req || !timingSafeEqual_(req.secret, BATCHMAIL_SECRET)) {
       return jsonOut_({
         ok: false,
         error: 'Invalid security token. Re-copy Code.gs from BatchMail and deploy a new version.',
@@ -387,14 +387,24 @@ function doPost(e) {
         ok: true,
         email: Session.getEffectiveUser().getEmail(),
         remainingQuota: MailApp.getRemainingDailyQuota(),
-        version: '1.2',
+        version: '1.3',
       });
     }
 
     if (action === 'schedule') {
       const job = req.job;
-      if (!job || !job.id || !Array.isArray(job.messages) || job.messages.length === 0) {
+      if (
+        !job ||
+        typeof job.id !== 'string' ||
+        !/^[a-zA-Z0-9_-]{4,100}$/.test(job.id) ||
+        !Array.isArray(job.messages) ||
+        job.messages.length === 0 ||
+        job.messages.length > 500
+      ) {
         return jsonOut_({ ok: false, error: 'Invalid campaign payload.' });
+      }
+      if (Array.isArray(job.attachments) && job.attachments.length > 15) {
+        return jsonOut_({ ok: false, error: 'Too many attachments in campaign payload.' });
       }
       const fileName = FILE_NAME_PREFIX + String(job.id).replace(/[^a-zA-Z0-9_-]/g, '') + '.json';
       const fileId = createOwnQueueFile_(fileName, JSON.stringify(job));
@@ -537,13 +547,22 @@ function dispatchBatchMailQueue() {
 
         const msg = messages[i];
         try {
+          const recipientEmail = sanitizeHeader_(msg.to);
+          if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(recipientEmail)) {
+            throw new Error('Invalid recipient email address.');
+          }
           const opts = {};
           if (msg.htmlBody) opts.htmlBody = msg.htmlBody;
-          if (payload.replyTo) opts.replyTo = payload.replyTo;
-          if (payload.fromName) opts.name = payload.fromName;
+          if (payload.replyTo) opts.replyTo = sanitizeHeader_(payload.replyTo);
+          if (payload.fromName) opts.name = sanitizeHeader_(payload.fromName);
           if (blobs.length > 0) opts.attachments = blobs;
 
-          MailApp.sendEmail(msg.to, msg.subject || '(No subject)', msg.textBody || ' ', opts);
+          MailApp.sendEmail(
+            recipientEmail,
+            sanitizeHeader_(msg.subject) || '(No subject)',
+            msg.textBody || ' ',
+            opts
+          );
           meta.sentCount = (meta.sentCount || 0) + 1;
         } catch (sendErr) {
           meta.failedCount = (meta.failedCount || 0) + 1;

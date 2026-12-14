@@ -21,11 +21,12 @@ import {
   isValidAppsScriptUrl,
   normalizeAppsScriptUrl,
   pingCloudScheduler,
-  saveDraftSecret,
+  resetDraftSecret,
 } from '../lib/cloudScheduler';
 
 interface CloudSchedulerModalProps {
   open: boolean;
+  accountEmail: string | null;
   config: CloudSchedulerConfig | null;
   onClose: () => void;
   onSaveConfig: (next: CloudSchedulerConfig) => void;
@@ -34,6 +35,7 @@ interface CloudSchedulerModalProps {
 
 export function CloudSchedulerModal({
   open,
+  accountEmail,
   config,
   onClose,
   onSaveConfig,
@@ -107,11 +109,19 @@ export function CloudSchedulerModal({
 
     try {
       const result = await pingCloudScheduler(cleanUrl, secret);
-      saveDraftSecret(secret);
+      const remoteEmail = (result.email || '').trim().toLowerCase();
+      const expectedEmail = (accountEmail || '').trim().toLowerCase();
+      if (expectedEmail && remoteEmail && remoteEmail !== expectedEmail) {
+        setError(
+          `This Apps Script is deployed under ${result.email}, which does not match your signed-in account (${accountEmail}). Deploy the script under ${accountEmail} or switch accounts.`
+        );
+        return;
+      }
+
       const nextConfig: CloudSchedulerConfig = {
         webAppUrl: cleanUrl,
         secret,
-        connectedEmail: result.email || config?.connectedEmail || 'Your Gmail',
+        connectedEmail: result.email || accountEmail || config?.connectedEmail || 'Your Gmail',
         remainingQuota: result.remainingQuota,
         connectedAt: config?.connectedAt || Date.now(),
         lastSyncedAt: Date.now(),
@@ -218,6 +228,8 @@ export function CloudSchedulerModal({
                       type="button"
                       onClick={() => {
                         onDisconnect();
+                        resetDraftSecret();
+                        setSecret(getOrCreateDraftSecret());
                         setWebAppUrl('');
                         setSuccessMessage(null);
                       }}

@@ -123,9 +123,11 @@ export function RecipientsView({
         try {
           onImportExcelBuffer(buffer, file.name);
           setShowPasteBox(false);
-        } catch {
+        } catch (err: unknown) {
           setImportError(
-            'Could not parse this Excel workbook. Please verify the file is not corrupted or password-protected.'
+            err instanceof Error && err.message
+              ? err.message
+              : 'Could not parse this Excel workbook. Please verify the file is a valid .xlsx workbook and not password-protected.'
           );
         }
       };

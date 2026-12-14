@@ -196,17 +196,41 @@ export function loadScheduledCampaigns(): ScheduledCampaign[] {
 }
 
 export function persistScheduledCampaigns(campaigns: ScheduledCampaign[]): boolean {
+  // Cloud-scheduled jobs sync strictly through authenticated Firestore — never write their recipient PII or attachments to localStorage
+  const browserOnly = campaigns.filter((c) => c.dispatchMode !== 'cloud');
   try {
-    localStorage.setItem(SCHEDULED_STORAGE_KEY, JSON.stringify(campaigns));
+    if (browserOnly.length === 0) {
+      localStorage.removeItem(SCHEDULED_STORAGE_KEY);
+      return true;
+    }
+    localStorage.setItem(SCHEDULED_STORAGE_KEY, JSON.stringify(browserOnly));
     return true;
   } catch {
     // If large attachments exceed localStorage quota, persist without crashing
     try {
-      const compact = campaigns.map((c) => ({ ...c, attachments: [] }));
+      const compact = browserOnly.map((c) => ({ ...c, attachments: [] }));
       localStorage.setItem(SCHEDULED_STORAGE_KEY, JSON.stringify(compact));
     } catch {
       // Ignore storage quota failure; in-memory queue stays active
     }
     return false;
+  }
+}
+
+export function clearLocalScheduledCampaignsForAccount(accountEmail?: string | null): void {
+  const key = (accountEmail || '').trim().toLowerCase();
+  if (!key || typeof localStorage === 'undefined') return;
+  try {
+    const existing = loadScheduledCampaigns();
+    const remaining = existing.filter(
+      (c) => c.dispatchMode !== 'cloud' && c.senderEmail.trim().toLowerCase() !== key
+    );
+    if (remaining.length === 0) {
+      localStorage.removeItem(SCHEDULED_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SCHEDULED_STORAGE_KEY, JSON.stringify(remaining));
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
