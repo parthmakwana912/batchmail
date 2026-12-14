@@ -46,6 +46,28 @@ export const initAuth = (
   });
 };
 
+function toFriendlyAuthError(error: unknown): unknown {
+  const code = (error as { code?: string } | null)?.code;
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return new Error(
+        `Google sign-in is not enabled for ${window.location.hostname}. Add this domain in Firebase Console → Authentication → Settings → Authorized domains, then try again.`
+      );
+    case 'auth/popup-blocked':
+      return new Error(
+        'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.'
+      );
+    case 'auth/operation-not-allowed':
+      return new Error(
+        'Google sign-in is disabled for this Firebase project. Enable the Google provider in Firebase Console → Authentication → Sign-in method.'
+      );
+    case 'auth/network-request-failed':
+      return new Error('Network error while contacting Google. Check your connection and try again.');
+    default:
+      return error;
+  }
+}
+
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
@@ -59,7 +81,7 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error) {
     console.error('Google sign-in error:', error);
-    throw error;
+    throw toFriendlyAuthError(error);
   } finally {
     isSigningIn = false;
   }

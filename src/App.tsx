@@ -1767,6 +1767,11 @@ export default function App() {
                 label={isAuthenticating ? 'Connecting…' : 'Sign in with Google'}
                 fullWidth
               />
+              {authError && activeTab !== 'send' && (
+                <p role="alert" className="text-[12px] leading-snug text-[var(--red-ink)]">
+                  {authError}
+                </p>
+              )}
             </div>
           )}
         </div>
