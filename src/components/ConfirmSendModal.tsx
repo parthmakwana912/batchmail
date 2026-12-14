@@ -10,8 +10,10 @@ interface ConfirmSendModalProps {
   mode: 'bulk' | 'test' | 'schedule';
   senderEmail: string;
   recipients: Recipient[];
+  recipientCountOverride?: number;
   sampleSubject: string;
   attachments: EmailAttachment[];
+  attachmentCountOverride?: number;
   scheduledAt?: number;
   isCloudSchedule?: boolean;
   onCancel: () => void;
@@ -23,8 +25,10 @@ export function ConfirmSendModal({
   mode,
   senderEmail,
   recipients,
+  recipientCountOverride,
   sampleSubject,
   attachments,
+  attachmentCountOverride,
   scheduledAt,
   isCloudSchedule = false,
   onCancel,
@@ -43,7 +47,8 @@ export function ConfirmSendModal({
 
   const isTest = mode === 'test';
   const isSchedule = mode === 'schedule';
-  const count = recipients.length;
+  const count = recipientCountOverride ?? recipients.length;
+  const attachmentCount = attachmentCountOverride ?? attachments.length;
   const previewList = recipients.slice(0, 6);
   const remaining = Math.max(0, count - previewList.length);
   const tzLabel = getLocalTimezoneLabel();
@@ -145,26 +150,37 @@ export function ConfirmSendModal({
                 </div>
               </div>
 
-              {attachments.length > 0 && (
+              {attachmentCount > 0 && (
                 <div className="space-y-1.5">
                   <div className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--mute)] tabular-nums">
-                    Fixed attachments included on every email ({attachments.length})
+                    Fixed attachments included on every email ({attachmentCount})
                   </div>
                   <div className="divide-y divide-[var(--line)] rounded-[10px] border-[1.5px] border-[var(--ink)] bg-[var(--paper)]">
-                    {attachments.map((att) => (
-                      <div
-                        key={att.id}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-[var(--ink)]"
-                      >
-                        <span className="inline-flex min-w-0 items-center gap-1.5">
-                          <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--indigo)]" />
-                          <span className="truncate font-semibold">{att.name}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[var(--mute)] tabular-nums">
-                          {formatFileSize(att.size)}
+                    {attachments.length > 0 ? (
+                      attachments.map((att) => (
+                        <div
+                          key={att.id}
+                          className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-[var(--ink)]"
+                        >
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--indigo)]" />
+                            <span className="truncate font-semibold">{att.name}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[var(--mute)] tabular-nums">
+                            {formatFileSize(att.size)}
+                          </span>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="flex items-center gap-2 px-3 py-2 text-xs text-[var(--mute)]">
+                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--indigo)]" />
+                        <span>
+                          {attachmentCount}{' '}
+                          {attachmentCount === 1 ? 'attachment' : 'attachments'} stored in your
+                          Google Cloud queue
                         </span>
                       </div>
-                    ))}
+                    )}
                   </div>
                 </div>
               )}
@@ -177,24 +193,33 @@ export function ConfirmSendModal({
                   </span>
                 </div>
                 <div className="max-h-44 overflow-y-auto divide-y divide-[var(--line)] rounded-[10px] border-[1.5px] border-[var(--ink)] bg-[var(--paper)]">
-                  {previewList.map((r) => (
-                    <div
-                      key={r.id}
-                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
-                    >
-                      <span className="truncate font-semibold text-[var(--ink)]">
-                        {r.name || (
-                          <span className="font-normal italic text-[var(--mute)]">
-                            Unnamed recipient
+                  {previewList.length > 0 ? (
+                    <>
+                      {previewList.map((r) => (
+                        <div
+                          key={r.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                        >
+                          <span className="truncate font-semibold text-[var(--ink)]">
+                            {r.name || (
+                              <span className="font-normal italic text-[var(--mute)]">
+                                Unnamed recipient
+                              </span>
+                            )}
                           </span>
-                        )}
-                      </span>
-                      <span className="shrink-0 font-mono text-[var(--mute)]">{r.email}</span>
-                    </div>
-                  ))}
-                  {remaining > 0 && (
-                    <div className="fg-subsurface px-3 py-2 font-mono text-[11px] font-semibold text-[var(--mute)] tabular-nums">
-                      + {remaining} more {remaining === 1 ? 'recipient' : 'recipients'}
+                          <span className="shrink-0 font-mono text-[var(--mute)]">{r.email}</span>
+                        </div>
+                      ))}
+                      {remaining > 0 && (
+                        <div className="fg-subsurface px-3 py-2 font-mono text-[11px] font-semibold text-[var(--mute)] tabular-nums">
+                          + {remaining} more {remaining === 1 ? 'recipient' : 'recipients'}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="fg-subsurface px-3 py-2.5 font-mono text-[11px] font-semibold text-[var(--mute)] tabular-nums">
+                      {count} {count === 1 ? 'recipient' : 'recipients'} stored in your Google Cloud
+                      queue
                     </div>
                   )}
                 </div>

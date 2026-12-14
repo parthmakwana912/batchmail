@@ -139,7 +139,8 @@ export function ScheduleOutcomeModal({
             <div className="max-h-[55vh] overflow-y-auto bg-[var(--card)] px-6 py-5 space-y-3">
               {campaigns.map((job) => {
                 const kind = getOutcomeKind(job);
-                const sent = job.sentCount ?? (kind === 'success' ? job.recipients.length : 0);
+                const totalRecipients = job.recipientCount ?? job.recipients.length;
+                const sent = job.sentCount ?? (kind === 'success' ? totalRecipients : 0);
                 const failed = job.failedCount ?? 0;
 
                 return (
@@ -187,8 +188,8 @@ export function ScheduleOutcomeModal({
 
                     <div className="font-mono text-[11px] text-[var(--mute)] tabular-nums">
                       Scheduled for {formatScheduledTimestamp(job.scheduledAt)} ({tzLabel}) ·{' '}
-                      {job.recipients.length}{' '}
-                      {job.recipients.length === 1 ? 'recipient' : 'recipients'}
+                      {totalRecipients}{' '}
+                      {totalRecipients === 1 ? 'recipient' : 'recipients'}
                     </div>
 
                     {(job.lastError || job.statusNote) && (

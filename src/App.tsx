@@ -71,6 +71,18 @@ import {
   sendCloudJobNow,
   serializeAttachmentsForCloud,
 } from './lib/cloudScheduler';
+import {
+  acknowledgeAccountCampaignOutcome,
+  createAccountScheduledCampaign,
+  deleteAccountCloudConfig,
+  deleteAccountScheduledCampaign,
+  loadAccountCloudConfig,
+  loadAccountScheduledCampaigns,
+  rescheduleAccountScheduledCampaign,
+  saveAccountCloudConfig,
+  syncAccountScheduledCampaignStatus,
+  updateAccountCloudQuota,
+} from './lib/firestoreSync';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { RecipientsView } from './components/RecipientsView';
 import { ComposeView } from './components/ComposeView';
@@ -89,6 +101,29 @@ import {
 
 const DEFAULT_TEMPLATE = STARTER_TEMPLATES[0];
 const THEME_STORAGE_KEY = 'dispatch_theme_v1';
+const CLOUD_MIGRATED_UIDS_KEY = 'dispatch_cloud_migrated_uids_v1';
+
+function hasMigratedUidToCloud(uid: string): boolean {
+  try {
+    const raw = localStorage.getItem(CLOUD_MIGRATED_UIDS_KEY);
+    if (!raw) return false;
+    const map = JSON.parse(raw) as Record<string, boolean>;
+    return Boolean(map && map[uid]);
+  } catch {
+    return false;
+  }
+}
+
+function markUidMigratedToCloud(uid: string): void {
+  try {
+    const raw = localStorage.getItem(CLOUD_MIGRATED_UIDS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    map[uid] = true;
+    localStorage.setItem(CLOUD_MIGRATED_UIDS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore localStorage errors
+  }
+}
 
 const TAB_META: Record<
   AppTab,
@@ -148,6 +183,8 @@ interface BatchSnapshot {
 interface PendingConfirmState {
   mode: 'bulk' | 'test' | 'schedule';
   recipients: Recipient[];
+  recipientCountOverride?: number;
+  attachmentCountOverride?: number;
   isRetry?: boolean;
   scheduledAt?: number;
   scheduledJobId?: string;
@@ -283,6 +320,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const stopRequestedRef = useRef(false);
   const isSendingRef = useRef(false);
+  const scheduledCampaignsRef = useRef<ScheduledCampaign[]>(scheduledCampaigns);
 
   const activeAccountEmail = user?.email?.trim().toLowerCase() ?? null;
 
@@ -297,6 +335,7 @@ export default function App() {
     (updater: (prev: ScheduledCampaign[]) => ScheduledCampaign[]) => {
       setScheduledCampaigns((prev) => {
         const next = updater(prev);
+        scheduledCampaignsRef.current = next;
         persistScheduledCampaigns(next);
         return next;
       });
@@ -544,92 +583,151 @@ export default function App() {
 
   const handleSaveCloudConfig = useCallback(
     (next: CloudSchedulerConfig) => {
-      if (!activeAccountEmail) return;
+      if (!activeAccountEmail || !user?.uid) return;
       setCloudConfig(next);
       saveCloudSchedulerConfig(activeAccountEmail, next);
+      markUidMigratedToCloud(user.uid);
       setCloudError(null);
+      void saveAccountCloudConfig(user.uid, next).catch(() => {
+        setCloudError(
+          'Connected on this device, but could not sync Cloud Auto-Send settings to your account.'
+        );
+      });
     },
-    [activeAccountEmail]
+    [activeAccountEmail, user?.uid]
   );
 
   const handleDisconnectCloud = useCallback(() => {
     if (activeAccountEmail) {
       clearCloudSchedulerConfig(activeAccountEmail);
     }
+    if (user?.uid) {
+      markUidMigratedToCloud(user.uid);
+      void deleteAccountCloudConfig(user.uid).catch(() => {
+        // Best-effort remote cleanup
+      });
+    }
     setCloudConfig(null);
     setCloudError(null);
-  }, [activeAccountEmail]);
+  }, [activeAccountEmail, user?.uid]);
 
   const syncCloudStatuses = useCallback(
-    async (overrideConfig?: CloudSchedulerConfig, overrideEmail?: string) => {
+    async (
+      overrideConfig?: CloudSchedulerConfig,
+      overrideEmail?: string,
+      overrideUid?: string
+    ) => {
       const targetConfig = overrideConfig ?? cloudConfig;
       const targetEmail = (overrideEmail ?? activeAccountEmail ?? '').trim().toLowerCase();
+      const targetUid = overrideUid ?? user?.uid ?? null;
       if (!targetConfig || !targetEmail) return;
       setIsSyncingCloud(true);
       setCloudError(null);
       try {
         const result = await fetchCloudStatuses(targetConfig);
+        const syncedAt = Date.now();
         const updatedConfig: CloudSchedulerConfig = {
           ...targetConfig,
           connectedEmail: result.email || targetConfig.connectedEmail,
           remainingQuota: result.remainingQuota,
-          lastSyncedAt: Date.now(),
+          lastSyncedAt: syncedAt,
         };
         setCloudConfig(updatedConfig);
         saveCloudSchedulerConfig(targetEmail, updatedConfig);
 
+        if (targetUid && result.remainingQuota !== targetConfig.remainingQuota) {
+          void updateAccountCloudQuota(
+            targetUid,
+            updatedConfig.connectedEmail,
+            updatedConfig.remainingQuota,
+            syncedAt
+          ).catch(() => {
+            // Non-blocking quota metadata sync
+          });
+        }
+
         const remoteMap = new Map(result.jobs.map((j) => [j.id, j]));
-        updateScheduledCampaigns((prev) =>
-          prev.map((job) => {
-            if (
-              job.dispatchMode !== 'cloud' ||
-              job.senderEmail.trim().toLowerCase() !== targetEmail
-            ) {
-              return job;
-            }
-            const remote = remoteMap.get(job.id);
-            if (!remote) return job;
+        const transformCloudJob = (job: ScheduledCampaign): ScheduledCampaign => {
+          if (
+            job.dispatchMode !== 'cloud' ||
+            job.senderEmail.trim().toLowerCase() !== targetEmail
+          ) {
+            return job;
+          }
+          const remote = remoteMap.get(job.id);
+          if (!remote) return job;
 
-            if (remote.status === 'completed') {
-              const parts = [`${remote.sentCount} sent`];
-              if (remote.failedCount > 0) parts.push(`${remote.failedCount} failed`);
-              const finishedAt = remote.completedAt
-                ? new Date(remote.completedAt).toLocaleTimeString([], {
-                    hour: 'numeric',
-                    minute: '2-digit',
-                  })
-                : 'Google Cloud';
-              const errSuffix = remote.lastError ? ` · ${remote.lastError}` : '';
-              return {
-                ...job,
-                status: 'completed' as const,
-                sentCount: remote.sentCount,
-                failedCount: remote.failedCount,
-                completedAt: remote.completedAt ?? job.completedAt ?? Date.now(),
-                lastError: remote.lastError,
-                outcomeNotified: job.outcomeNotified ?? false,
-                statusNote: `Sent via Google Cloud (${finishedAt}) · ${parts.join(' · ')}${errSuffix}`,
-              };
-            }
-
-            if (remote.status === 'dispatching') {
-              return {
-                ...job,
-                status: 'dispatching' as const,
-                sentCount: remote.sentCount,
-                failedCount: remote.failedCount,
-                statusNote: `Google Cloud sending (${remote.sentCount}/${remote.totalCount} sent)…`,
-              };
-            }
-
+          if (remote.status === 'completed') {
+            const parts = [`${remote.sentCount} sent`];
+            if (remote.failedCount > 0) parts.push(`${remote.failedCount} failed`);
+            const finishedAt = remote.completedAt
+              ? new Date(remote.completedAt).toLocaleTimeString([], {
+                  hour: 'numeric',
+                  minute: '2-digit',
+                })
+              : 'Google Cloud';
+            const errSuffix = remote.lastError ? ` · ${remote.lastError}` : '';
             return {
               ...job,
-              scheduledAt: remote.scheduledAt || job.scheduledAt,
-              status: 'scheduled' as const,
-              statusNote: 'Queued on Google Cloud · Safe to close browser or turn off PC',
+              recipientCount: job.recipientCount ?? (remote.totalCount || job.recipients.length),
+              status: 'completed' as const,
+              sentCount: remote.sentCount,
+              failedCount: remote.failedCount,
+              completedAt: remote.completedAt ?? job.completedAt ?? Date.now(),
+              lastError: remote.lastError,
+              outcomeNotified: job.outcomeNotified ?? false,
+              statusNote: `Sent via Google Cloud (${finishedAt}) · ${parts.join(' · ')}${errSuffix}`,
             };
-          })
-        );
+          }
+          if (remote.status === 'dispatching') {
+            return {
+              ...job,
+              recipientCount: job.recipientCount ?? (remote.totalCount || job.recipients.length),
+              status: 'dispatching' as const,
+              sentCount: remote.sentCount,
+              failedCount: remote.failedCount,
+              statusNote: `Google Cloud sending (${remote.sentCount}/${remote.totalCount} sent)…`,
+            };
+          }
+          return {
+            ...job,
+            recipientCount: job.recipientCount ?? (remote.totalCount || job.recipients.length),
+            scheduledAt: remote.scheduledAt || job.scheduledAt,
+            status: 'scheduled' as const,
+            statusNote: 'Queued on Google Cloud · Safe to close browser or turn off PC',
+          };
+        };
+
+        const changedJobsForFirestore: ScheduledCampaign[] = [];
+        for (const job of scheduledCampaignsRef.current) {
+          if (
+            job.dispatchMode !== 'cloud' ||
+            job.senderEmail.trim().toLowerCase() !== targetEmail ||
+            job.status === 'completed'
+          ) {
+            continue;
+          }
+          const updatedJob = transformCloudJob(job);
+          const hasMaterialChange =
+            updatedJob.status !== job.status ||
+            updatedJob.sentCount !== job.sentCount ||
+            updatedJob.failedCount !== job.failedCount ||
+            updatedJob.scheduledAt !== job.scheduledAt ||
+            updatedJob.lastError !== job.lastError;
+          if (hasMaterialChange) {
+            changedJobsForFirestore.push(updatedJob);
+          }
+        }
+
+        updateScheduledCampaigns((prev) => prev.map(transformCloudJob));
+
+        if (targetUid && changedJobsForFirestore.length > 0) {
+          for (const changed of changedJobsForFirestore) {
+            void syncAccountScheduledCampaignStatus(targetUid, changed).catch(() => {
+              // Non-blocking remote status mirror
+            });
+          }
+        }
       } catch (err: unknown) {
         setCloudError(
           err instanceof Error ? err.message : 'Unable to sync status from Google Cloud.'
@@ -638,36 +736,136 @@ export default function App() {
         setIsSyncingCloud(false);
       }
     },
-    [cloudConfig, activeAccountEmail, updateScheduledCampaigns]
+    [cloudConfig, activeAccountEmail, user?.uid, updateScheduledCampaigns]
   );
 
-  // Scope Cloud Auto-Send strictly to the signed-in account & sync cloud outcomes immediately on login
+  // Sync account-specific Cloud Auto-Send config & scheduled queue from Firestore across devices
   useEffect(() => {
-    if (!activeAccountEmail) {
+    if (!activeAccountEmail || !user?.uid) {
       setCloudConfig(null);
       setCloudError(null);
       setCloudModalOpen(false);
       return;
     }
 
-    const accountCloud = loadCloudSchedulerConfig(activeAccountEmail);
-    setCloudConfig(accountCloud);
+    let cancelled = false;
+    const currentUid = user.uid;
+    const currentEmail = activeAccountEmail;
+
+    // Reset immediately on account switch so another account's relay never flashes
+    const localCachedConfig = loadCloudSchedulerConfig(currentEmail);
+    setCloudConfig(localCachedConfig);
     setCloudError(null);
 
-    if (accountCloud) {
-      const hasUnfinishedCloudJobs = scheduledCampaigns.some(
-        (c) =>
-          c.dispatchMode === 'cloud' &&
-          c.senderEmail.trim().toLowerCase() === activeAccountEmail &&
-          c.status !== 'completed'
-      );
-      if (hasUnfinishedCloudJobs) {
-        void syncCloudStatuses(accountCloud, activeAccountEmail);
+    const hydrateAccountFromFirestore = async () => {
+      let resolvedConfig: CloudSchedulerConfig | null = localCachedConfig;
+
+      try {
+        const remoteConfig = await loadAccountCloudConfig(currentUid);
+        if (cancelled) return;
+
+        if (remoteConfig) {
+          resolvedConfig = remoteConfig;
+          setCloudConfig(remoteConfig);
+          saveCloudSchedulerConfig(currentEmail, remoteConfig);
+          markUidMigratedToCloud(currentUid);
+        } else if (localCachedConfig && !hasMigratedUidToCloud(currentUid)) {
+          // One-time automatic migration of an existing localStorage relay into Firestore
+          resolvedConfig = localCachedConfig;
+          markUidMigratedToCloud(currentUid);
+          void saveAccountCloudConfig(currentUid, localCachedConfig).catch(() => {
+            // Non-blocking background migration
+          });
+        } else {
+          // Firestore is authoritative once migrated: account has no Cloud Auto-Send configured
+          resolvedConfig = null;
+          setCloudConfig(null);
+          clearCloudSchedulerConfig(currentEmail);
+          markUidMigratedToCloud(currentUid);
+        }
+      } catch {
+        // If Firestore is temporarily unreachable, fall back gracefully to local cache for this account
       }
-    }
+
+      let mergedHasUnfinishedCloudJobs = false;
+
+      try {
+        const remoteCampaigns = await loadAccountScheduledCampaigns(currentUid);
+        if (cancelled) return;
+
+        const remoteIds = new Set(remoteCampaigns.map((c) => c.id));
+        const currentSnapshot = scheduledCampaignsRef.current;
+        const localOnlyCloudJobsToUpload = currentSnapshot.filter(
+          (c) =>
+            c.senderEmail.trim().toLowerCase() === currentEmail &&
+            c.dispatchMode === 'cloud' &&
+            !remoteIds.has(c.id)
+        );
+
+        mergedHasUnfinishedCloudJobs =
+          remoteCampaigns.some((c) => c.status !== 'completed') ||
+          localOnlyCloudJobsToUpload.some((c) => c.status !== 'completed');
+
+        updateScheduledCampaigns((prev) => {
+          const localById = new Map(prev.map((c) => [c.id, c]));
+          const mergedForAccount: ScheduledCampaign[] = [];
+
+          // Keep all non-cloud jobs, jobs belonging to other accounts, and un-migrated local cloud jobs
+          const retainedOther = prev.filter((c) => {
+            const sameAccount = c.senderEmail.trim().toLowerCase() === currentEmail;
+            if (!sameAccount || c.dispatchMode !== 'cloud') return true;
+            return !remoteIds.has(c.id);
+          });
+
+          for (const remote of remoteCampaigns) {
+            const localMatch = localById.get(remote.id);
+            const merged: ScheduledCampaign = localMatch
+              ? {
+                  ...localMatch,
+                  ...remote,
+                  recipients: localMatch.recipients,
+                  attachments: localMatch.attachments,
+                  recipientCount: remote.recipientCount ?? localMatch.recipients.length,
+                  attachmentCount: remote.attachmentCount ?? localMatch.attachments.length,
+                  outcomeNotified: Boolean(remote.outcomeNotified || localMatch.outcomeNotified),
+                }
+              : remote;
+            mergedForAccount.push(merged);
+          }
+
+          return [...retainedOther, ...mergedForAccount].sort(
+            (a, b) => a.scheduledAt - b.scheduledAt
+          );
+        });
+
+        for (const legacyJob of localOnlyCloudJobsToUpload) {
+          void createAccountScheduledCampaign(currentUid, legacyJob).catch(() => {
+            // Non-blocking background sync
+          });
+        }
+      } catch {
+        // Fallback to locally cached queue if Firestore list fails
+        mergedHasUnfinishedCloudJobs = scheduledCampaignsRef.current.some(
+          (c) =>
+            c.dispatchMode === 'cloud' &&
+            c.senderEmail.trim().toLowerCase() === currentEmail &&
+            c.status !== 'completed'
+        );
+      }
+
+      if (!cancelled && resolvedConfig && mergedHasUnfinishedCloudJobs) {
+        void syncCloudStatuses(resolvedConfig, currentEmail, currentUid);
+      }
+    };
+
+    void hydrateAccountFromFirestore();
+
+    return () => {
+      cancelled = true;
+    };
     // Intentionally triggers on account login/logout/switch
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeAccountEmail]);
+  }, [user?.uid, activeAccountEmail]);
 
   const handleRequestScheduleSend = useCallback(
     (scheduledAt: number) => {
@@ -1072,10 +1270,11 @@ export default function App() {
             messages: preparedMessages,
           });
 
+          const syncedAt = Date.now();
           const updatedCloud: CloudSchedulerConfig = {
             ...cloudConfig,
             remainingQuota: res.remainingQuota,
-            lastSyncedAt: Date.now(),
+            lastSyncedAt: syncedAt,
           };
           setCloudConfig(updatedCloud);
           saveCloudSchedulerConfig(user?.email || updatedCloud.connectedEmail, updatedCloud);
@@ -1083,7 +1282,7 @@ export default function App() {
           const nextJob: ScheduledCampaign = {
             id: jobId,
             scheduledAt,
-            createdAt: Date.now(),
+            createdAt: syncedAt,
             senderEmail: user?.email || cloudConfig.connectedEmail,
             subject: activeSnapshot.subject,
             body: activeSnapshot.body,
@@ -1093,6 +1292,8 @@ export default function App() {
             delayMs: activeSnapshot.delayMs,
             recipients: queue.map((r) => ({ ...r, extra: { ...r.extra } })),
             attachments: [...activeSnapshot.attachments],
+            recipientCount: queue.length,
+            attachmentCount: activeSnapshot.attachments.length,
             status: 'scheduled',
             statusNote: 'Queued on Google Cloud · Safe to close browser or turn off PC',
             dispatchMode: 'cloud',
@@ -1102,6 +1303,19 @@ export default function App() {
           updateScheduledCampaigns((prev) =>
             [nextJob, ...prev].sort((a, b) => a.scheduledAt - b.scheduledAt)
           );
+          if (user?.uid) {
+            void createAccountScheduledCampaign(user.uid, nextJob).catch(() => {
+              // Non-blocking Firestore mirror
+            });
+            void updateAccountCloudQuota(
+              user.uid,
+              updatedCloud.connectedEmail,
+              updatedCloud.remainingQuota,
+              syncedAt
+            ).catch(() => {
+              // Non-blocking quota update
+            });
+          }
           setNowMs(Date.now());
         } catch (err: unknown) {
           setCloudError(
@@ -1158,30 +1372,34 @@ export default function App() {
           try {
             const res = await sendCloudJobNow(cloudConfig, found.id);
             const remote = res.job;
-            updateScheduledCampaigns((prev) =>
-              prev.map((c) => {
-                if (c.id !== found.id) return c;
-                if (remote && remote.status === 'completed') {
-                  const parts = [`${remote.sentCount} sent`];
-                  if (remote.failedCount > 0) parts.push(`${remote.failedCount} failed`);
-                  return {
-                    ...c,
+            const nextJobState: ScheduledCampaign =
+              remote && remote.status === 'completed'
+                ? {
+                    ...found,
                     status: 'completed' as const,
                     sentCount: remote.sentCount,
                     failedCount: remote.failedCount,
                     completedAt: remote.completedAt ?? Date.now(),
                     lastError: remote.lastError,
                     outcomeNotified: true,
-                    statusNote: `Sent via Google Cloud · ${parts.join(' · ')}`,
+                    statusNote: `Sent via Google Cloud · ${remote.sentCount} sent${
+                      remote.failedCount > 0 ? ` · ${remote.failedCount} failed` : ''
+                    }`,
+                  }
+                : {
+                    ...found,
+                    status: 'dispatching' as const,
+                    statusNote:
+                      'Dispatching on Google Cloud… Click Sync cloud status to refresh.',
                   };
-                }
-                return {
-                  ...c,
-                  status: 'dispatching' as const,
-                  statusNote: 'Dispatching on Google Cloud… Click Sync cloud status to refresh.',
-                };
-              })
+            updateScheduledCampaigns((prev) =>
+              prev.map((c) => (c.id === found.id ? nextJobState : c))
             );
+            if (user?.uid) {
+              void syncAccountScheduledCampaignStatus(user.uid, nextJobState).catch(() => {
+                // Non-blocking remote status mirror
+              });
+            }
           } catch (err: unknown) {
             setCloudError(
               err instanceof Error ? err.message : 'Unable to trigger cloud dispatch.'
@@ -1216,6 +1434,7 @@ export default function App() {
     replyTo,
     attachments,
     delayMs,
+    user?.uid,
     user?.email,
     user?.displayName,
     cloudConfig,
@@ -1241,8 +1460,13 @@ export default function App() {
         }
       }
       updateScheduledCampaigns((prev) => prev.filter((c) => c.id !== id));
+      if (user?.uid && target?.dispatchMode === 'cloud') {
+        void deleteAccountScheduledCampaign(user.uid, id).catch(() => {
+          // Non-blocking remote cleanup
+        });
+      }
     },
-    [scheduledCampaigns, cloudConfig, updateScheduledCampaigns]
+    [scheduledCampaigns, cloudConfig, user?.uid, updateScheduledCampaigns]
   );
 
   const handleRescheduleCampaign = useCallback(
@@ -1261,6 +1485,10 @@ export default function App() {
           return;
         }
       }
+      const nextNote =
+        target?.dispatchMode === 'cloud'
+          ? 'Queued on Google Cloud · Safe to close browser or turn off PC'
+          : undefined;
       updateScheduledCampaigns((prev) =>
         prev
           .map((c) =>
@@ -1278,9 +1506,19 @@ export default function App() {
           )
           .sort((a, b) => a.scheduledAt - b.scheduledAt)
       );
+      if (user?.uid && target?.dispatchMode === 'cloud') {
+        void rescheduleAccountScheduledCampaign(
+          user.uid,
+          id,
+          nextScheduledAt,
+          nextNote ?? ''
+        ).catch(() => {
+          // Non-blocking remote sync
+        });
+      }
       setNowMs(Date.now());
     },
-    [scheduledCampaigns, cloudConfig, updateScheduledCampaigns]
+    [scheduledCampaigns, cloudConfig, user?.uid, updateScheduledCampaigns]
   );
 
   const handleSendScheduledNow = useCallback(
@@ -1292,6 +1530,8 @@ export default function App() {
         setConfirmState({
           mode: 'bulk',
           recipients: job.recipients,
+          recipientCountOverride: job.recipientCount ?? job.recipients.length,
+          attachmentCountOverride: job.attachmentCount ?? job.attachments.length,
           scheduledJobId: job.id,
           snapshot: {
             subject: job.subject,
@@ -1352,6 +1592,15 @@ export default function App() {
 
   const handleClearCompletedScheduled = useCallback(() => {
     if (!activeAccountEmail) return;
+    const completedCloudIds = scheduledCampaignsRef.current
+      .filter(
+        (c) =>
+          c.status === 'completed' &&
+          c.dispatchMode === 'cloud' &&
+          c.senderEmail.trim().toLowerCase() === activeAccountEmail
+      )
+      .map((c) => c.id);
+
     updateScheduledCampaigns((prev) =>
       prev.filter(
         (c) =>
@@ -1361,11 +1610,28 @@ export default function App() {
           )
       )
     );
-  }, [activeAccountEmail, updateScheduledCampaigns]);
+    if (user?.uid && completedCloudIds.length > 0) {
+      for (const jobId of completedCloudIds) {
+        void deleteAccountScheduledCampaign(user.uid, jobId).catch(() => {
+          // Non-blocking remote cleanup
+        });
+      }
+    }
+  }, [activeAccountEmail, user?.uid, updateScheduledCampaigns]);
 
   const handleDismissOutcomePopup = useCallback(
     (navigateToSendTab = false) => {
       if (!activeAccountEmail) return;
+      const acknowledgedCloudIds = scheduledCampaignsRef.current
+        .filter(
+          (c) =>
+            c.dispatchMode === 'cloud' &&
+            c.senderEmail.trim().toLowerCase() === activeAccountEmail &&
+            !c.outcomeNotified &&
+            (c.status === 'completed' || c.status === 'missed' || c.status === 'auth-required')
+        )
+        .map((c) => c.id);
+
       updateScheduledCampaigns((prev) =>
         prev.map((c) => {
           if (
@@ -1378,11 +1644,18 @@ export default function App() {
           return c;
         })
       );
+      if (user?.uid && acknowledgedCloudIds.length > 0) {
+        for (const jobId of acknowledgedCloudIds) {
+          void acknowledgeAccountCampaignOutcome(user.uid, jobId).catch(() => {
+            // Non-blocking remote acknowledgment
+          });
+        }
+      }
       if (navigateToSendTab) {
         navigateToTab('send');
       }
     },
-    [activeAccountEmail, updateScheduledCampaigns, navigateToTab]
+    [activeAccountEmail, user?.uid, updateScheduledCampaigns, navigateToTab]
   );
 
   const pendingOutcomeCampaigns = useMemo(() => {
@@ -2024,8 +2297,10 @@ export default function App() {
             : user?.email || cloudConfig?.connectedEmail || ''
         }
         recipients={confirmState?.recipients ?? []}
+        recipientCountOverride={confirmState?.recipientCountOverride}
         sampleSubject={confirmSubjectPreview}
         attachments={confirmState?.snapshot?.attachments ?? attachments}
+        attachmentCountOverride={confirmState?.attachmentCountOverride}
         scheduledAt={confirmState?.scheduledAt}
         isCloudSchedule={confirmState?.mode === 'schedule' && Boolean(cloudConfig)}
         onCancel={() => setConfirmState(null)}

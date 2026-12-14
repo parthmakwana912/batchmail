@@ -1,0 +1,295 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: /users/{userId}/settings
+    // Document ID: cloudScheduler (fixed)
+    // Fields:
+    //   - ownerId: string (required, immutable, == userId)
+    //   - webAppUrl: string (required, valid Apps Script /exec URL, 45..500 chars)
+    //   - secret: string (required, 16..128 chars)
+    //   - connectedEmail: string (required, 3..320 chars)
+    //   - remainingQuota: int (required, 0..10000)
+    //   - connectedAt: int (required, > 0)
+    //   - lastSyncedAt: int (required, >= 0)
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
+    //   - updatedAt: timestamp (required, == request.time on create/update)
+    //
+    // Collection: /users/{userId}/scheduledCampaigns
+    // Document ID: {campaignId} (matches record.id)
+    // Fields:
+    //   - id: string (required, immutable, == campaignId, 4..100 chars)
+    //   - ownerId: string (required, immutable, == userId)
+    //   - senderEmail: string (required, 3..320 chars)
+    //   - subject: string (required, 0..500 chars)
+    //   - scheduledAt: int (required, > 0)
+    //   - createdAtMs: int (required, immutable, > 0)
+    //   - recipientCount: int (required, immutable, 0..5000)
+    //   - attachmentCount: int (required, immutable, 0..50)
+    //   - dispatchMode: string (required, immutable, == 'cloud')
+    //   - status: string (required, enum)
+    //   - statusNote: string (required, 0..500 chars)
+    //   - sentCount: int (required, 0..5000)
+    //   - failedCount: int (required, 0..5000)
+    //   - completedAt: int (required, >= 0)
+    //   - lastError: string (required, 0..500 chars)
+    //   - outcomeNotified: bool (required)
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
+    //   - updatedAt: timestamp (required, == request.time on create/update)
+    //
+    // ===============================================================
+
+    // Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Functions ---
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.uid != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 4
+        && id.size() <= 100
+        && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function affectedKeys() {
+      return incoming().diff(existing()).affectedKeys();
+    }
+
+    function isValidEmail(val) {
+      return val is string
+        && val.size() >= 3
+        && val.size() <= 320
+        && val.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isValidAppsScriptUrl(val) {
+      return val is string
+        && val.size() >= 45
+        && val.size() <= 500
+        && val.matches('^https://script\\.google\\.com/macros/s/[A-Za-z0-9_-]+/exec$');
+    }
+
+    function isValidCloudSchedulerSettings(data, userId) {
+      let keys = [
+        'ownerId',
+        'webAppUrl',
+        'secret',
+        'connectedEmail',
+        'remainingQuota',
+        'connectedAt',
+        'lastSyncedAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(keys)
+        && data.keys().hasOnly(keys)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidAppsScriptUrl(data.webAppUrl)
+        && data.secret is string
+        && data.secret.size() >= 16
+        && data.secret.size() <= 128
+        && isValidEmail(data.connectedEmail)
+        && data.remainingQuota is int
+        && data.remainingQuota >= 0
+        && data.remainingQuota <= 10000
+        && data.connectedAt is int
+        && data.connectedAt > 0
+        && data.lastSyncedAt is int
+        && data.lastSyncedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignStatus(status) {
+      return status is string
+        && status in ['scheduled', 'dispatching', 'completed', 'missed', 'auth-required'];
+    }
+
+    function isValidScheduledCampaign(data, userId, campaignId) {
+      let keys = [
+        'id',
+        'ownerId',
+        'senderEmail',
+        'subject',
+        'scheduledAt',
+        'createdAtMs',
+        'recipientCount',
+        'attachmentCount',
+        'dispatchMode',
+        'status',
+        'statusNote',
+        'sentCount',
+        'failedCount',
+        'completedAt',
+        'lastError',
+        'outcomeNotified',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(keys)
+        && data.keys().hasOnly(keys)
+        && data.id is string
+        && data.id == campaignId
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidEmail(data.senderEmail)
+        && data.subject is string
+        && data.subject.size() <= 500
+        && data.scheduledAt is int
+        && data.scheduledAt > 0
+        && data.createdAtMs is int
+        && data.createdAtMs > 0
+        && data.recipientCount is int
+        && data.recipientCount >= 0
+        && data.recipientCount <= 5000
+        && data.attachmentCount is int
+        && data.attachmentCount >= 0
+        && data.attachmentCount <= 50
+        && data.dispatchMode is string
+        && data.dispatchMode == 'cloud'
+        && isValidCampaignStatus(data.status)
+        && data.statusNote is string
+        && data.statusNote.size() <= 500
+        && data.sentCount is int
+        && data.sentCount >= 0
+        && data.sentCount <= 5000
+        && data.failedCount is int
+        && data.failedCount >= 0
+        && data.failedCount <= 5000
+        && data.completedAt is int
+        && data.completedAt >= 0
+        && data.lastError is string
+        && data.lastError.size() <= 500
+        && data.outcomeNotified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isRescheduleCampaignAction() {
+      return existing().status != 'completed'
+        && incoming().status == 'scheduled'
+        && affectedKeys().hasOnly(['scheduledAt', 'status', 'statusNote', 'updatedAt']);
+    }
+
+    function isSyncCampaignStatusAction() {
+      return existing().status != 'completed'
+        && affectedKeys().hasOnly([
+          'scheduledAt',
+          'status',
+          'statusNote',
+          'sentCount',
+          'failedCount',
+          'completedAt',
+          'lastError',
+          'outcomeNotified',
+          'updatedAt'
+        ]);
+    }
+
+    function isAcknowledgeOutcomeAction() {
+      return existing().outcomeNotified == false
+        && incoming().outcomeNotified == true
+        && affectedKeys().hasOnly(['outcomeNotified', 'updatedAt']);
+    }
+
+    // --- Per-Account Settings (Cloud Auto-Send Relay) ---
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId)
+        && settingId == 'cloudScheduler'
+        && (resource == null || existing().ownerId == userId);
+
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && settingId == 'cloudScheduler'
+        && isValidCloudSchedulerSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && settingId == 'cloudScheduler'
+        && existing().ownerId == userId
+        && isValidCloudSchedulerSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          affectedKeys().hasOnly(['remainingQuota', 'lastSyncedAt', 'connectedEmail', 'updatedAt'])
+          || affectedKeys().hasOnly(['webAppUrl', 'secret', 'connectedEmail', 'remainingQuota', 'connectedAt', 'lastSyncedAt', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId)
+        && settingId == 'cloudScheduler'
+        && existing().ownerId == userId;
+    }
+
+    // --- Per-Account Cloud Scheduled Campaigns Queue ---
+
+    match /users/{userId}/scheduledCampaigns/{campaignId} {
+      allow get: if isOwner(userId)
+        && isValidId(campaignId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if isOwner(userId)
+        && resource.data.ownerId == request.auth.uid
+        && request.query.limit <= 50;
+
+      allow create: if isOwner(userId)
+        && isValidId(campaignId)
+        && isValidScheduledCampaign(incoming(), userId, campaignId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(campaignId)
+        && existing().ownerId == request.auth.uid
+        && isValidScheduledCampaign(incoming(), userId, campaignId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().senderEmail == existing().senderEmail
+        && incoming().subject == existing().subject
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().recipientCount == existing().recipientCount
+        && incoming().attachmentCount == existing().attachmentCount
+        && incoming().dispatchMode == existing().dispatchMode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isRescheduleCampaignAction()
+          || isSyncCampaignStatusAction()
+          || isAcknowledgeOutcomeAction()
+        );
+
+      allow delete: if isOwner(userId)
+        && isValidId(campaignId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

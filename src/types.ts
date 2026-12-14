@@ -92,6 +92,8 @@ export interface ScheduledCampaign {
   delayMs: number;
   recipients: Recipient[];
   attachments: EmailAttachment[];
+  recipientCount?: number;
+  attachmentCount?: number;
   status: ScheduledCampaignStatus;
   statusNote?: string;
   dispatchMode?: ScheduledDispatchMode;

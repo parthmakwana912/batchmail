@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "CloudSchedulerSettings": {
+      "title": "CloudSchedulerSettings",
+      "description": "Account-specific Google Apps Script Cloud Auto-Send relay configuration synced across devices for a single authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning account."
+        },
+        "webAppUrl": {
+          "type": "string",
+          "description": "Deployed Google Apps Script Web App /exec URL."
+        },
+        "secret": {
+          "type": "string",
+          "description": "Per-account shared secret embedded in the user's Apps Script relay."
+        },
+        "connectedEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Gmail address reported by the Apps Script relay."
+        },
+        "remainingQuota": {
+          "type": "integer",
+          "description": "Last known daily MailApp remaining quota."
+        },
+        "connectedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the relay was first connected."
+        },
+        "lastSyncedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds of the latest cloud status sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the settings document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "webAppUrl",
+        "secret",
+        "connectedEmail",
+        "remainingQuota",
+        "connectedAt",
+        "lastSyncedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduledCampaignRecord": {
+      "title": "ScheduledCampaignRecord",
+      "description": "Compact cross-device metadata for a Cloud Auto-Send scheduled email batch owned by a single authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique scheduled job identifier matching the Apps Script job ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning account."
+        },
+        "senderEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Gmail address that owns and dispatches the campaign."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Campaign subject line template."
+        },
+        "scheduledAt": {
+          "type": "integer",
+          "description": "Scheduled dispatch timestamp in epoch milliseconds."
+        },
+        "createdAtMs": {
+          "type": "integer",
+          "description": "Client creation timestamp in epoch milliseconds."
+        },
+        "recipientCount": {
+          "type": "integer",
+          "description": "Total number of recipients queued in the cloud batch."
+        },
+        "attachmentCount": {
+          "type": "integer",
+          "description": "Total number of fixed attachments included on the cloud batch."
+        },
+        "dispatchMode": {
+          "type": "string",
+          "enum": ["cloud"],
+          "description": "Execution mode for cross-device synced scheduled campaigns."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "dispatching", "completed", "missed", "auth-required"],
+          "description": "Current lifecycle status of the scheduled campaign."
+        },
+        "statusNote": {
+          "type": "string",
+          "description": "Human-readable status summary."
+        },
+        "sentCount": {
+          "type": "integer",
+          "description": "Number of emails sent so far."
+        },
+        "failedCount": {
+          "type": "integer",
+          "description": "Number of emails that failed to send."
+        },
+        "completedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when dispatch completed (0 if not completed)."
+        },
+        "lastError": {
+          "type": "string",
+          "description": "Most recent error message reported by Apps Script (empty string if none)."
+        },
+        "outcomeNotified": {
+          "type": "boolean",
+          "description": "Whether the user has dismissed the post-login outcome notification."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "senderEmail",
+        "subject",
+        "scheduledAt",
+        "createdAtMs",
+        "recipientCount",
+        "attachmentCount",
+        "dispatchMode",
+        "status",
+        "statusNote",
+        "sentCount",
+        "failedCount",
+        "completedAt",
+        "lastError",
+        "outcomeNotified",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/CloudSchedulerSettings"
+      },
+      "description": "Private per-account settings subcollection containing the fixed 'cloudScheduler' document."
+    },
+    "/users/{userId}/scheduledCampaigns/{campaignId}": {
+      "schema": {
+        "$ref": "#/entities/ScheduledCampaignRecord"
+      },
+      "description": "Private per-account subcollection of compact Cloud Auto-Send scheduled campaign records."
+    }
+  }
+}

@@ -859,15 +859,19 @@ export function SendView({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
-                            {job.recipients.length}{' '}
-                            {job.recipients.length === 1 ? 'recipient' : 'recipients'}
+                            {job.recipientCount ?? job.recipients.length}{' '}
+                            {(job.recipientCount ?? job.recipients.length) === 1
+                              ? 'recipient'
+                              : 'recipients'}
                           </span>
-                          {job.attachments.length > 0 && (
+                          {(job.attachmentCount ?? job.attachments.length) > 0 && (
                             <>
                               <span aria-hidden="true">·</span>
                               <span>
-                                {job.attachments.length}{' '}
-                                {job.attachments.length === 1 ? 'attachment' : 'attachments'}
+                                {job.attachmentCount ?? job.attachments.length}{' '}
+                                {(job.attachmentCount ?? job.attachments.length) === 1
+                                  ? 'attachment'
+                                  : 'attachments'}
                               </span>
                             </>
                           )}
