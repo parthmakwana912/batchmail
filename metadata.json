@@ -1,0 +1,6 @@
+{
+  "name": "Dispatch — Bulk Email Studio",
+  "description": "Upload CSV contact lists, craft personalized email templates with recipient placeholders, preview every message, and send bulk emails directly through Gmail.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
